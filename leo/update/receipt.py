@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,34 +55,116 @@ def new_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def _pid_alive(pid: Any) -> bool:
-    """Best-effort liveness check; a receipt must never raise on a bad pid."""
-    try:
-        value = int(pid or 0)
-    except (TypeError, ValueError):
-        return False
-    if value <= 0:
-        return False
-    if value == os.getpid():
-        return True
-    if os.name == "nt":  # pragma: no cover - Windows only
-        import ctypes
+def _normalize_start_time(raw: Any) -> str | None:
+    if not isinstance(raw, (str, int, float)) or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    return text or None
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, value)
-        if not handle:
-            return False
+
+def _pid_start_time(pid: Any) -> str | None:
+    """Best-effort process start-time token for a live pid, or None.
+
+    Stored alongside a pid in receipts so OS pid reuse (or a reboot) cannot
+    make a dead updater or supervisor look alive. Returning None means
+    "cannot tell", never raises.
+    """
+    value = _positive_int(pid)
+    if value is None:
+        return None
+    if sys.platform.startswith("linux"):
         try:
-            return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == 0x102
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
-    try:
-        os.kill(value, 0)
-    except ProcessLookupError:
+            with open(f"/proc/{value}/stat", "rb") as fh:
+                stat = fh.read()
+            # comm may contain spaces or ')'; fields after the last ')' start
+            # at field 3 (state), so field 22 (starttime) is index 19.
+            rest = stat.rsplit(b")", 1)[1].split()
+            start_ticks = rest[19].decode("ascii")
+        except (OSError, IndexError, ValueError):
+            return None
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(
+                encoding="utf-8",
+            ).strip()
+        except OSError:
+            boot_id = ""
+        return f"{boot_id}:{start_ticks}" if boot_id else start_ticks
+    if sys.platform == "darwin":  # pragma: no cover - macOS only
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(value), "-o", "lstart="],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode != 0:
+                return None
+            lstart = " ".join(proc.stdout.split())
+            return lstart or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    if os.name == "nt":  # pragma: no cover - Windows only
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, value)
+            if not handle:
+                return None
+            try:
+                creation = wintypes.FILETIME()
+                exit_time = wintypes.FILETIME()
+                kernel_time = wintypes.FILETIME()
+                user_time = wintypes.FILETIME()
+                if not kernel32.GetProcessTimes(
+                    handle, ctypes.byref(creation), ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time), ctypes.byref(user_time),
+                ):
+                    return None
+                ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                return str(ticks) if ticks else None
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _pid_alive(pid: Any, expected_start_time: str | None = None) -> bool:
+    """Best-effort liveness check; a receipt must never raise on a bad pid.
+
+    When ``expected_start_time`` is provided, the live process's start time is
+    compared against it so an unrelated process reusing the pid is treated as
+    dead rather than the original owner.
+    """
+    value = _positive_int(pid)
+    if value is None:
         return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    if value != os.getpid():
+        if os.name == "nt":  # pragma: no cover - Windows only
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, value)
+            if not handle:
+                return False
+            try:
+                if ctypes.windll.kernel32.WaitForSingleObject(handle, 0) != 0x102:
+                    return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        else:
+            try:
+                os.kill(value, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                pass
+            except OSError:
+                return False
+    expected = _normalize_start_time(expected_start_time)
+    if expected is not None:
+        actual = _pid_start_time(value)
+        if actual is not None and actual != expected:
+            return False
     return True
 
 
@@ -123,21 +207,25 @@ class Receipt:
     def outcome(self) -> str:
         return str(self.data.get("outcome") or "")
 
-    def owners(self) -> list[int]:
-        """Pids that keep this receipt legitimately ``running``."""
-        result: list[int] = []
-        for key in ("pid", "supervisor_pid"):
-            try:
-                value = int(self.data.get(key) or 0)
-            except (TypeError, ValueError):
-                value = 0
-            if value > 0:
-                result.append(value)
+    def owner_records(self) -> list[tuple[int, str | None]]:
+        """``(pid, start_time)`` pairs that keep this receipt legitimately ``running``."""
+        result: list[tuple[int, str | None]] = []
+        for pid_key, start_key in (
+            ("pid", "pid_start_time"),
+            ("supervisor_pid", "supervisor_start_time"),
+        ):
+            value = _positive_int(self.data.get(pid_key))
+            if value is not None:
+                result.append((value, _normalize_start_time(self.data.get(start_key))))
         return result
 
+    def owners(self) -> list[int]:
+        """Pids that keep this receipt legitimately ``running``."""
+        return [pid for pid, _ in self.owner_records()]
+
     def has_live_owner(self) -> bool:
-        """True if at least one recorded owning pid is still alive."""
-        return any(_pid_alive(pid) for pid in self.owners())
+        """True if at least one recorded owning process is still alive."""
+        return any(_pid_alive(pid, start_time) for pid, start_time in self.owner_records())
 
     def display(self) -> dict[str, Any]:
         """A copy with a dead ``running`` attempt shown as ``interrupted``.
@@ -210,6 +298,10 @@ class Receipt:
         return self._save()
 
     def update(self, **fields: Any) -> bool:
+        if "pid" in fields and "pid_start_time" not in fields:
+            fields["pid_start_time"] = _pid_start_time(fields["pid"])
+        if "supervisor_pid" in fields and "supervisor_start_time" not in fields:
+            fields["supervisor_start_time"] = _pid_start_time(fields["supervisor_pid"])
         self.data.update(fields)
         return self._save()
 
@@ -286,10 +378,15 @@ class ReceiptStore:
         from_commit: str,
         to_commit: str,
         pid: int | None = None,
+        pid_start_time: str | None = None,
         now: datetime | None = None,
     ) -> Receipt:
         moment = now or utcnow()
         receipt_id = new_id()
+        owner_pid = os.getpid() if pid is None else int(pid)
+        owner_start_time = (
+            _pid_start_time(owner_pid) if pid_start_time is None else pid_start_time
+        )
         data: dict[str, Any] = {
             "id": receipt_id,
             "started_at": iso(moment),
@@ -306,9 +403,11 @@ class ReceiptStore:
             "rolled_back": False,
             # Extra bookkeeping fields: a running receipt is only
             # "interrupted" when every process that could still finish it is
-            # gone, and that needs the pids on disk.
-            "pid": os.getpid() if pid is None else int(pid),
+            # gone, and that needs the pids and their start times on disk.
+            "pid": owner_pid,
+            "pid_start_time": owner_start_time,
             "supervisor_pid": None,
+            "supervisor_start_time": None,
         }
         path = self.directory / f"{utc_stamp(moment)}-{receipt_id}.json"
         receipt = Receipt(self, path, data)

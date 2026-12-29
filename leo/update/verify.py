@@ -602,6 +602,7 @@ class Supervisor:
     pid: int | None
     health_url: str
     timeout: float
+    start_time: str | None = None
 
     @property
     def started(self) -> bool:
@@ -685,4 +686,10 @@ def start_supervisor(
         pid = int(getattr(process, "pid", 0) or 0) or None
     except (TypeError, ValueError):
         pid = None
-    return Supervisor(script=script, pid=pid, health_url=url, timeout=seconds)
+    from .receipt import _pid_start_time
+
+    start_time = _pid_start_time(pid) if pid is not None else None
+    return Supervisor(
+        script=script, pid=pid, health_url=url, timeout=seconds,
+        start_time=start_time,
+    )

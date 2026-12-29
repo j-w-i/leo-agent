@@ -523,7 +523,10 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
             popen=kw.get("popen"), backup_dir=backup,
         )
         if supervisor.started:
-            receipt.update(supervisor_pid=supervisor.pid)
+            receipt.update(
+                supervisor_pid=supervisor.pid,
+                supervisor_start_time=supervisor.start_time,
+            )
             receipt.step("verify", "watching",
                          f"{supervisor.health_url} for {int(supervisor.timeout)}s "
                          f"({supervisor.script.name})", now=now)
@@ -560,7 +563,7 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
         # No restart was scheduled: stop the supervisor before it rolls
         # back code that is not even loaded yet.
         _terminate(supervisor.pid)
-        receipt.update(supervisor_pid=None)
+        receipt.update(supervisor_pid=None, supervisor_start_time=None)
         receipt.step("verify", "cancelled", "no restart was scheduled", now=now)
     if snapshot_path is not None or not kw["no_snapshot"]:
         directory = snapshot_path.parent if snapshot_path is not None else snapshot_dir(home)

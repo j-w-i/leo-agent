@@ -1521,3 +1521,88 @@ def test_app_health_payload_carries_process_pid(tmp_path):
     payload = asyncio.run(app.health())
     assert payload["pid"] == os.getpid()
     assert verify.health_pid(payload) == os.getpid()
+
+
+def test_receipt_records_start_times_and_detects_pid_reuse(home, monkeypatch):
+    from leo.update import receipt as receipt_mod
+
+    current_start = receipt_mod._pid_start_time(os.getpid())
+    assert current_start is not None and current_start != ""
+
+    # Matching start time -> alive; mismatched start time -> treated as dead (reused pid).
+    assert receipt_mod._pid_alive(os.getpid(), current_start) is True
+    assert receipt_mod._pid_alive(os.getpid(), f"{current_start}-reused") is False
+    # Legacy receipt without recorded start time falls back to pid-only liveness.
+    assert receipt_mod._pid_alive(os.getpid(), None) is True
+
+    # If start time cannot be inspected on an unsupported platform, do not falsely declare dead.
+    monkeypatch.setattr(receipt_mod, "_pid_start_time", lambda _pid: None)
+    assert receipt_mod._pid_alive(os.getpid(), current_start) is True
+    monkeypatch.undo()
+
+    store = ReceiptStore(home)
+    rec = store.create(branch="main", from_commit="a" * 40, to_commit="b" * 40)
+    assert rec.data["pid"] == os.getpid()
+    assert rec.data["pid_start_time"] == current_start
+    assert rec.data["supervisor_pid"] is None
+    assert rec.data["supervisor_start_time"] is None
+    assert rec.has_live_owner() is True
+
+    rec.update(supervisor_pid=os.getpid())
+    assert rec.data["supervisor_start_time"] == current_start
+    rec.update(supervisor_pid=None)
+    assert rec.data["supervisor_start_time"] is None
+
+
+def test_reconcile_dead_receipt_not_fooled_by_reused_supervisor_pid(root, home):
+    import subprocess
+    import sys
+    from leo.update import receipt as receipt_mod
+
+    # Spawn a real unrelated live process whose pid will simulate OS pid reuse.
+    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        unrelated_start = receipt_mod._pid_start_time(unrelated.pid)
+        assert unrelated_start is not None
+
+        store = ReceiptStore(home)
+        reused = store.create(
+            branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+        )
+        reused.update(
+            restarted=True,
+            supervisor_pid=unrelated.pid,
+            supervisor_start_time=f"{unrelated_start}-old-supervisor",
+            baseline_pid=1234,
+        )
+        assert reused.has_live_owner() is False
+        assert reused.display()["outcome"] == "interrupted"
+
+        manager = UpdateManager(_deps(
+            root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+            health_probe=lambda: {"ok": True, "pid": 5678},
+        ))
+        report = manager.status()
+        assert report.data["receipt"]["outcome"] == "success"
+        assert report.data["receipt"]["verified"] is True
+
+        # Conversely, a live supervisor whose start time matches MUST still block reconciliation.
+        live = store.create(
+            branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+        )
+        live.update(
+            restarted=True,
+            supervisor_pid=unrelated.pid,
+            supervisor_start_time=unrelated_start,
+            baseline_pid=1234,
+        )
+        assert live.has_live_owner() is True
+        assert live.display()["outcome"] == "running"
+        assert receipt_mod.reconcile_dead_receipt(
+            live, current_commit="b" * 40, healthy=True, serving_pid=5678, home=home,
+        ) is False
+        assert store.load(live.path).outcome == "running"
+    finally:
+        unrelated.terminate()
+        unrelated.wait(timeout=5)
+

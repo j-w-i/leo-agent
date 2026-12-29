@@ -892,7 +892,10 @@ class UpdateManager:
             popen=self.deps.popen,
         )
         if supervisor.started:
-            receipt.update(supervisor_pid=supervisor.pid)
+            receipt.update(
+                supervisor_pid=supervisor.pid,
+                supervisor_start_time=supervisor.start_time,
+            )
             receipt.step(
                 "verify", "watching",
                 f"{supervisor.health_url} for {int(supervisor.timeout)}s "
@@ -947,7 +950,7 @@ class UpdateManager:
         # (it would otherwise roll back code that is not even loaded yet).
         if supervisor.started:
             _terminate(supervisor.pid)
-            receipt.update(supervisor_pid=None)
+            receipt.update(supervisor_pid=None, supervisor_start_time=None)
             receipt.step("verify", "cancelled", "no restart was scheduled", now=now)
         receipt.finish("success", now=now, verified=False)
         return UpdateReport(
