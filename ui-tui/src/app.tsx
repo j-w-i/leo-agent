@@ -31,7 +31,12 @@ import { describeApproval, describeToolCall } from "./activity";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { clarifyReserve, maskSecret } from "./clarify";
-import { editComposer, removeLastCodePoint } from "./editing";
+import {
+  createTerminalBackspaceTracker,
+  editComposer,
+  removeLastCodePoint,
+  type TerminalBackspaceTracker,
+} from "./editing";
 import {
   filterSkills,
   isSelectableSkill,
@@ -253,18 +258,21 @@ export function App({
   const [rows, setRows] = useState<Row[]>(() => feedRows(initialFeed));
   const [{ text: input, cursor }, edit] = useReducer(editComposer, { text: "", cursor: 0 });
   // Ink 6 reports both terminal Backspace (DEL) and forward Delete (CSI 3~)
-  // as key.delete. Remember which one arrived before useInput decodes it.
-  const { internal_eventEmitter } = useStdin();
-  const terminalBackspace = useRef(false);
+  // as key.delete. Feature-detect Ink's private input emitter so a future Ink
+  // upgrade that removes it degrades gracefully to backspace instead of
+  // crashing or inverting Backspace into forward Delete.
+  const stdinContext = useStdin() as { internal_eventEmitter?: unknown };
+  const backspaceTracker = useRef<TerminalBackspaceTracker | null>(null);
   useEffect(() => {
-    const remember = (raw: string) => {
-      terminalBackspace.current = raw === "\x7f";
-    };
-    internal_eventEmitter.prependListener("input", remember);
+    const tracker = createTerminalBackspaceTracker(stdinContext?.internal_eventEmitter);
+    backspaceTracker.current = tracker;
     return () => {
-      internal_eventEmitter.off("input", remember);
+      tracker.dispose();
+      if (backspaceTracker.current === tracker) {
+        backspaceTracker.current = null;
+      }
     };
-  }, [internal_eventEmitter]);
+  }, [stdinContext?.internal_eventEmitter]);
   const [busy, setBusy] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(Date.now());
@@ -1745,7 +1753,7 @@ export function App({
       return;
     }
     if (key.backspace || key.delete) {
-      edit(key.backspace || terminalBackspace.current ? "backspace" : "delete");
+      edit(backspaceTracker.current?.resolveDeleteAction(key) ?? "backspace");
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "u") {

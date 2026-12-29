@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import React from "react";
+import { render, useInput, useStdin } from "ink";
 
-import { editComposer, removeLastCodePoint } from "../dist/editing.mjs";
+import {
+  createTerminalBackspaceTracker,
+  editComposer,
+  hasInkInputEmitter,
+  removeLastCodePoint,
+} from "../dist/editing.mjs";
 
 test("backspacing an emoji removes the whole character", () => {
   assert.equal(removeLastCodePoint("hi 👋"), "hi ");
@@ -58,3 +67,114 @@ test("word deletion keeps the suffix and replacements reset the cursor", () => {
   assert.deepEqual(editComposer(mid, { replace: "/help " }), { text: "/help ", cursor: 6 });
   assert.deepEqual(editComposer(mid, { replace: "" }), { text: "", cursor: 0 });
 });
+
+test("terminal backspace tracker distinguishes DEL from forward delete and disposes cleanly", () => {
+  const emitter = new EventEmitter();
+  const observed = [];
+  emitter.on("input", (raw) => {
+    observed.push({ raw, action: tracker.resolveDeleteAction({ delete: true }) });
+  });
+
+  const tracker = createTerminalBackspaceTracker(emitter);
+  assert.equal(tracker.supported, true);
+  assert.equal(hasInkInputEmitter(emitter), true);
+
+  emitter.emit("input", "\x7f");
+  emitter.emit("input", "\x1b[3~");
+  assert.deepEqual(observed, [
+    { raw: "\x7f", action: "backspace" },
+    { raw: "\x1b[3~", action: "delete" },
+  ]);
+  assert.equal(tracker.resolveDeleteAction({ backspace: true, delete: false }), "backspace");
+
+  tracker.dispose();
+  assert.equal(emitter.listenerCount("input"), 1);
+});
+
+test("terminal backspace tracker degrades gracefully when internal_eventEmitter is absent or changed", () => {
+  for (const invalid of [undefined, null, {}, { prependListener: () => {} }, { off: () => {} }]) {
+    assert.equal(hasInkInputEmitter(invalid), false);
+    const tracker = createTerminalBackspaceTracker(invalid);
+    assert.equal(tracker.supported, false);
+    assert.equal(tracker.resolveDeleteAction({ delete: true }), "backspace");
+    assert.equal(tracker.resolveDeleteAction({ backspace: true }), "backspace");
+    assert.doesNotThrow(() => tracker.dispose());
+  }
+
+  // Supports emitters exposing only removeListener (without off).
+  let removed = false;
+  let listener = null;
+  const legacyEmitter = {
+    prependListener(_event, fn) {
+      listener = fn;
+    },
+    removeListener(_event, fn) {
+      if (fn === listener) removed = true;
+    },
+  };
+  const tracker = createTerminalBackspaceTracker(legacyEmitter);
+  assert.equal(tracker.supported, true);
+  listener("\x1b[3~");
+  assert.equal(tracker.resolveDeleteAction({ delete: true }), "delete");
+  tracker.dispose();
+  assert.equal(removed, true);
+});
+
+test("Ink contract: useStdin exposes internal_eventEmitter for Backspace vs Delete disambiguation", async () => {
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.setRawMode = () => stdin;
+  stdin.ref = () => stdin;
+  stdin.unref = () => stdin;
+  const stdout = new PassThrough();
+  stdout.columns = 80;
+  stdout.rows = 24;
+
+  let trackerSupported = null;
+  const actions = [];
+
+  function Probe() {
+    const stdinContext = useStdin();
+    const trackerRef = React.useRef(null);
+    React.useEffect(() => {
+      const tracker = createTerminalBackspaceTracker(stdinContext?.internal_eventEmitter);
+      trackerSupported = tracker.supported;
+      trackerRef.current = tracker;
+      return () => {
+        tracker.dispose();
+        trackerRef.current = null;
+      };
+    }, [stdinContext?.internal_eventEmitter]);
+
+    useInput((_chunk, key) => {
+      if (key.backspace || key.delete) {
+        actions.push(trackerRef.current?.resolveDeleteAction(key) ?? "backspace");
+      }
+    });
+
+    return null;
+  }
+
+  const instance = render(React.createElement(Probe), { stdin, stdout, debug: true });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(
+      trackerSupported,
+      true,
+      "Ink's useStdin().internal_eventEmitter API disappeared or changed shape; update composer Backspace/Delete handling",
+    );
+
+    stdin.write("\x7f");
+    stdin.write("\x1b[3~");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.deepEqual(
+      actions,
+      ["backspace", "delete"],
+      "Ink's internal_eventEmitter no longer emits raw '\\x7f' / '\\x1b[3~' before useInput",
+    );
+  } finally {
+    instance.unmount();
+  }
+});
+

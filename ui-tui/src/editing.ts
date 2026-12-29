@@ -52,3 +52,65 @@ export function editComposer({ text, cursor }: Composer, edit: Edit): Composer {
     : removeLastCodePoint(before);
   return { text: edit === "left" ? text : prefix + after, cursor: prefix.length };
 }
+
+export interface InkInputEmitter {
+  prependListener(event: "input", listener: (raw: string) => void): unknown;
+  off?(event: "input", listener: (raw: string) => void): unknown;
+  removeListener?(event: "input", listener: (raw: string) => void): unknown;
+}
+
+export interface TerminalBackspaceTracker {
+  /** True when Ink's private input emitter is available and attached. */
+  readonly supported: boolean;
+  /** Resolve an Ink backspace/delete key event to backward or forward deletion. */
+  resolveDeleteAction(key: { backspace?: boolean; delete?: boolean }): "backspace" | "delete";
+  /** Detach any listener installed on the emitter. */
+  dispose(): void;
+}
+
+export function hasInkInputEmitter(value: unknown): value is InkInputEmitter {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<InkInputEmitter>;
+  return (
+    typeof candidate.prependListener === "function" &&
+    (typeof candidate.off === "function" || typeof candidate.removeListener === "function")
+  );
+}
+
+/**
+ * Feature-detect Ink's private `internal_eventEmitter` so the composer can
+ * tell terminal Backspace (DEL, `\x7f`) apart from forward Delete (CSI 3~)
+ * without crashing if a future Ink release changes or removes that API.
+ *
+ * When the private emitter is unavailable, degrades gracefully by treating
+ * both `key.backspace` and `key.delete` as `"backspace"`, preserving ordinary
+ * backspacing rather than silently turning Backspace into forward Delete.
+ */
+export function createTerminalBackspaceTracker(
+  emitter: unknown,
+): TerminalBackspaceTracker {
+  if (!hasInkInputEmitter(emitter)) {
+    return {
+      supported: false,
+      resolveDeleteAction: () => "backspace",
+      dispose: () => {},
+    };
+  }
+  let lastWasTerminalBackspace = false;
+  const remember = (raw: string) => {
+    lastWasTerminalBackspace = raw === "\x7f";
+  };
+  emitter.prependListener("input", remember);
+  return {
+    supported: true,
+    resolveDeleteAction: (key) =>
+      key.backspace || lastWasTerminalBackspace ? "backspace" : "delete",
+    dispose: () => {
+      if (typeof emitter.off === "function") {
+        emitter.off("input", remember);
+      } else {
+        emitter.removeListener?.("input", remember);
+      }
+    },
+  };
+}
