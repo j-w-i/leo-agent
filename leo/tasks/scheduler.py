@@ -108,6 +108,7 @@ def parse_cron(expression: str) -> tuple[set[int], set[int], set[int], set[int],
         raise ValueError(f"cron expression must have 5 fields: {expression!r}")
     parsed: list[set[int]] = []
     for index, (field, (low, high)) in enumerate(zip(fields, _FIELD_LIMITS)):
+        max_input = 7 if index == 4 else high
         values: set[int] = set()
         for part in field.split(","):
             base, _, step_text = part.partition("/")
@@ -129,19 +130,16 @@ def parse_cron(expression: str) -> tuple[set[int], set[int], set[int], set[int],
                 # "5/10" means 5, 15, 25, ...; without this the step yielded
                 # a single value and the job ran at 1/10th of its frequency.
                 end = high if step_text else start
+            if not low <= start <= max_input or not low <= end <= max_input:
+                # Validate bounds before expanding range() so huge malformed ranges
+                # (e.g. "0-999999999 * * * *") fail in O(1) without allocating.
+                raise ValueError(f"cron field out of range in {expression!r}: {part!r}")
             if start > end:
                 raise ValueError(f"invalid cron range in {expression!r}")
             values.update(range(start, end + 1, step))
         if index == 4:
-            # Cron allows 7 as an alias for Sunday. Do this *before* the
-            # bounds check: filtering 7 out first made "* * * * 7" an empty
-            # field that could never match.
+            # Cron allows 7 as an alias for Sunday.
             values = {0 if value == 7 else value for value in values}
-        invalid = sorted(value for value in values if not low <= value <= high)
-        if invalid:
-            # Silently dropping out-of-range values would turn "0,60 * * * *"
-            # into a job that runs only at minute 0.
-            raise ValueError(f"cron field out of range in {expression!r}: {invalid}")
         parsed.append(values)
     return tuple(parsed)  # type: ignore[return-value]
 

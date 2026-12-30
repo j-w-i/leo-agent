@@ -861,9 +861,31 @@ def test_cron_rejects_out_of_range_fields():
         "0 0 32 * *",
         "0 0 * 13 *",
         "0 0 * * 8",
+        "0 0 * * 7-8",
+        "0-60 * * * *",
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="out of range"):
             parse_cron(expression)
+
+
+def test_cron_rejects_huge_ranges_without_expanding():
+    # Would hang or OOM if range() were expanded before validating bounds.
+    for expression in (
+        "0-999999999999 * * * *",
+        "0 0-999999999999 * * *",
+        "0 0 1-999999999999 * *",
+        "0 0 * 1-999999999999 *",
+        "0 0 * * 0-999999999999",
+        "0-999999999999/1 * * * *",
+        "999999999999/2 * * * *",
+    ):
+        with pytest.raises(ValueError, match="out of range"):
+            parse_cron(expression)
+
+    # Sunday alias 7 still works in ranges, steps, and scalars.
+    assert parse_cron("0 0 * * 5-7")[4] == {0, 5, 6}
+    assert parse_cron("0 0 * * 5-7/2")[4] == {0, 5}
+    assert parse_cron("0 0 * * 7-7")[4] == {0}
 
 
 def test_non_positive_every_interval_is_rejected():
