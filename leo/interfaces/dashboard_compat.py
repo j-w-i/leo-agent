@@ -2266,9 +2266,11 @@ async def _run_turn(
                     await conn.event("message.start", session_id, {})
             elif kind == "status":
                 status = str(event.get("status") or "")
-                if status:
+                message = str(event.get("message") or "").strip()
+                if status or message:
                     await conn.event("status.update", session_id, {
-                        "kind": status, "text": status,
+                        "kind": status or "status",
+                        "text": message or status,
                     })
             elif kind == "thinking.delta":
                 text = str(event.get("delta") or "")

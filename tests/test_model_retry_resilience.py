@@ -863,3 +863,130 @@ async def test_rate_limit_terminal_row_resumable(app) -> None:
     assert metadata["resumable"] is True
     assert "rate limited" in result["content"]
     assert "kept dropping" not in result["content"]
+
+
+def test_recovery_budget_resets_episode_attempts_on_success() -> None:
+    """#530: isolated drops that recover across a long multi-step turn must not
+    exhaust max_attempts, while accumulated recovery time still caps the turn."""
+    now = {"t": 0.0}
+    budget = RecoveryBudget(
+        budget_seconds=90.0, max_attempts=8, status_after_seconds=5.0,
+        clock=lambda: now["t"],
+    )
+    for _ in range(5):
+        budget.begin_episode("primary")
+        budget.note_retry_attempt("primary")
+        now["t"] += 2.0
+        budget.end_episode()
+        assert budget.attempts == 0
+        assert budget.status_shown is False
+        assert budget.can_retry()
+
+    assert budget.total_attempts == 10
+    assert budget.elapsed() == 10.0
+
+    # Accumulated wall-clock recovery time still stops runaway retries.
+    budget.begin_episode("primary")
+    now["t"] += 85.0
+    assert not budget.can_retry()
+    err = budget.annotate(ModelTransportError("dropped"))
+    assert err.attempts >= 1
+    assert err.recovery_exhausted is True
+
+
+@pytest.mark.asyncio
+async def test_stream_retry_emits_live_countdown_status_chunks() -> None:
+    """#530: stream retries emit live status chunks with reason, attempt count,
+    and per-second countdown during backoff."""
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadError("")
+        return httpx.Response(
+            200,
+            content=_sse({"choices": [{"delta": {"content": "ok"},
+                                        "finish_reason": "stop"}]}),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        )
+
+    provider = _provider(handler, sleeps=sleeps)
+    provider.backoff_base = 2.5
+    provider.retry_jitter = False
+    request = _request()
+    from leo.models.provider import attach_recovery_budget
+
+    attach_recovery_budget(request, RecoveryBudget(max_attempts=8))
+    chunks = [c async for c in provider.stream_events(request)]
+    statuses = [c.text for c in chunks if c.kind == "status"]
+    assert sleeps == [1.0, 1.0, 0.5]
+    assert statuses == [
+        "Connection dropped — retrying in 3s (attempt 2/8)…",
+        "Connection dropped — retrying in 2s (attempt 2/8)…",
+        "Connection dropped — retrying in 1s (attempt 2/8)…",
+        "Connection dropped — retrying (attempt 2/8)…",
+    ]
+    assert "".join(c.text for c in chunks if c.kind == "text") == "ok"
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stream_retry_429_reports_rate_limited_reason_and_countdown() -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429, headers={"retry-after": "2"},
+                json={"error": {"message": "slow down"}}, request=request,
+            )
+        return httpx.Response(
+            200,
+            content=_sse({"choices": [{"delta": {"content": "ok"},
+                                        "finish_reason": "stop"}]}),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        )
+
+    provider = _provider(handler, sleeps=sleeps)
+    chunks = [c async for c in provider.stream_events(_request())]
+    statuses = [c.text for c in chunks if c.kind == "status"]
+    assert sleeps == [1.0, 1.0]
+    assert statuses == [
+        "Rate limited — retrying in 2s (attempt 2/4)…",
+        "Rate limited — retrying in 1s (attempt 2/4)…",
+        "Rate limited — retrying (attempt 2/4)…",
+    ]
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ask_stream_emits_live_retry_status_and_terminal_attempt_count(app) -> None:
+    """#530: ask_stream yields live status events immediately on retry, and
+    terminal retryable errors include the attempt count even on 1 attempt."""
+    router = _DropThenContinueRouter()
+    app.router = router
+    events = [e async for e in app.ask_stream("say hello", channel="test")]
+    retry_events = [
+        e for e in events
+        if e.get("type") == "status" and e.get("status") == "retrying"
+    ]
+    assert retry_events, "retry status event must be emitted in the stream"
+    assert retry_events[0]["attempt"] == 2
+    assert retry_events[0]["max_attempts"] == 8
+    assert "Connection dropped" in retry_events[0]["message"]
+    assert "attempt 2/8" in retry_events[0]["message"]
+
+    single = ModelTransportError("connection dropped")
+    single.attempts = 1
+    single.providers_tried = ["primary"]
+    _, content = LeoApp._model_error_content(single)
+    assert "(1 attempt, 1 model)" in content
+

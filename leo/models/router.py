@@ -33,6 +33,7 @@ from .provider import (
     build_provider,
     classify_model_error,
     estimate_request_tokens,
+    format_retry_status,
     is_failoverable_model_error,
     recovery_budget_for,
     usage_from_counts,
@@ -1335,7 +1336,11 @@ class ModelRouter:
             elif budget.status_due():
                 yield StreamChunk(
                     kind="status",
-                    text=f"Connection dropped — retrying (attempt {budget.attempts + 1})…",
+                    text=format_retry_status(
+                        attempt_error,
+                        next_attempt=budget.attempts + 1,
+                        max_attempts=budget.max_attempts,
+                    ),
                 )
         if (
             isinstance(last_error, ModelEmptyOutputError)

@@ -471,6 +471,35 @@ def stream_error_kind(detail: Any, message: str = "") -> str:
     return "stream_parse"
 
 
+_RETRY_REASON_LABELS: dict[str, str] = {
+    "rate_limit": "Rate limited",
+    "timeout": "Model timed out",
+    "request_timeout_conflict": "Model timed out",
+    "server": "Upstream error",
+    "stream_parse": "Malformed stream data",
+}
+
+
+def format_retry_status(
+    exc: BaseException,
+    *,
+    next_attempt: int,
+    max_attempts: int | None = None,
+    wait_seconds: float | None = None,
+) -> str:
+    """Format a live retry status line with reason, attempt count, and countdown."""
+    reason = _RETRY_REASON_LABELS.get(classify_model_error(exc), "Connection dropped")
+    attempt_label = (
+        f"attempt {next_attempt}/{max_attempts}"
+        if max_attempts is not None and max_attempts > 0
+        else f"attempt {next_attempt}"
+    )
+    if wait_seconds is not None and wait_seconds > 0:
+        secs = max(1, math.ceil(wait_seconds))
+        return f"{reason} — retrying in {secs}s ({attempt_label})…"
+    return f"{reason} — retrying ({attempt_label})…"
+
+
 class RecoveryBudget:
     """Whole-turn ceiling for model-call recovery (issue #408, Phase 2).
 
@@ -479,12 +508,13 @@ class RecoveryBudget:
     retry unit is always the model call, never the turn: completed tool
     results stay in context and are never re-run.
 
-    ``attempts`` counts recovery-sequence attempts (the attempt that first
-    failed plus every retry/failover/re-entry); ordinary successful model
-    calls in a long tool turn do not consume it. Wall clock is accumulated
-    recovery time across episodes, so tool execution between two separate
-    drops does not eat the budget, but a dead provider cannot hang one
-    recovery — or the turn's recoveries in total — past the ceiling.
+    ``attempts`` counts recovery attempts in the current failure episode
+    (reset when a model call succeeds so isolated drops across a long
+    multi-step turn do not starve later steps); ``total_attempts`` keeps
+    the turn-wide total for telemetry and terminal errors. Wall clock is
+    accumulated recovery time across episodes, so tool execution between
+    two separate drops does not eat the budget, while a dead provider
+    still cannot hang a turn past ``budget_seconds``.
     """
 
     def __init__(
@@ -500,6 +530,7 @@ class RecoveryBudget:
         self.status_after_seconds = max(0.0, float(status_after_seconds))
         self._clock = clock or time.monotonic
         self.attempts = 0
+        self.total_attempts = 0
         self.providers_tried: list[str] = []
         self.status_shown = False
         self.failover_shown = False
@@ -547,6 +578,7 @@ class RecoveryBudget:
         if self._episode_started is None:
             self._episode_started = self._clock()
             self.attempts += 1
+            self.total_attempts += 1
 
     def note_retry_attempt(self, provider: str = "") -> None:
         """Count one retry / failover / turn-loop re-entry attempt."""
@@ -554,12 +586,16 @@ class RecoveryBudget:
         if self._episode_started is None:
             self._episode_started = self._clock()
         self.attempts += 1
+        self.total_attempts += 1
 
     def end_episode(self) -> None:
-        """A model call succeeded; bank the recovery time and close."""
-        # A later, separate drop in the same turn is a new episode and
-        # gets its own single malformed-data retry.
+        """A model call succeeded; bank recovery time and reset episode counters."""
+        # A later, separate drop in the same turn is a fresh episode: it gets
+        # its own attempt allowance, malformed-data retry, and live status,
+        # while accumulated recovery wall-clock time still caps the turn.
         self.parse_retry_used = False
+        self.attempts = 0
+        self.status_shown = False
         if self._episode_started is not None:
             self._accumulated += max(0.0, self._clock() - self._episode_started)
             self._episode_started = None
@@ -594,7 +630,7 @@ class RecoveryBudget:
     def annotate(self, error: BaseException) -> BaseException:
         """Stamp attempt/provider truth onto a terminal error."""
         if isinstance(error, ModelError):
-            error.attempts = self.attempts
+            error.attempts = max(self.attempts, self.total_attempts, 1 if self.in_episode else 0)
             error.providers_tried = list(self.providers_tried)
             error.recovery_exhausted = self.exhausted()
         return error
@@ -1350,6 +1386,17 @@ class BaseHTTPProvider:
             retryable=kind in RETRYABLE_KINDS,
         )
 
+    def _backoff_delay(self, attempt: int, retry_after: float | None = None) -> float:
+        """Compute backoff delay before retry ``attempt`` (1-based)."""
+        if retry_after is not None:
+            return min(max(0.0, float(retry_after)), MAX_RETRY_AFTER_SECONDS)
+        delay = min(
+            self.backoff_base * (2 ** max(0, attempt - 1)), self.backoff_cap
+        )
+        if self.retry_jitter:
+            delay *= 0.5 + 0.5 * self._rand()
+        return max(0.0, delay)
+
     async def _backoff(self, attempt: int, retry_after: float | None = None) -> None:
         """Sleep before retry ``attempt`` (1-based): 1s, 2s, 4s, cap 8s.
 
@@ -1360,14 +1407,7 @@ class BaseHTTPProvider:
         before we ever sleep. Cancellation during the sleep propagates:
         a user stop in backoff cancels the turn immediately.
         """
-        if retry_after is not None:
-            delay = min(max(0.0, float(retry_after)), MAX_RETRY_AFTER_SECONDS)
-        else:
-            delay = min(
-                self.backoff_base * (2 ** max(0, attempt - 1)), self.backoff_cap
-            )
-            if self.retry_jitter:
-                delay *= 0.5 + 0.5 * self._rand()
+        delay = self._backoff_delay(attempt, retry_after)
         if delay > 0:
             await self._sleep(delay)
 
@@ -1634,7 +1674,7 @@ class BaseHTTPProvider:
                 or attempt >= max_attempts
             ):
                 self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
-                raise error
+                raise budget.annotate(error) if budget is not None else error
             if budget is not None and not budget.can_retry():
                 self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
                 raise budget.annotate(error)
@@ -1644,7 +1684,7 @@ class BaseHTTPProvider:
                 and retry_after > budget.remaining()
             ):
                 self._record_stream_state(state, request, (time.perf_counter() - started) * 1000)
-                raise error
+                raise budget.annotate(error)
             log.warning(
                 "model stream retry",
                 extra={"provider": self.name, "attempt": attempt, "error": self._redact(str(error))[:200]},
@@ -1657,21 +1697,54 @@ class BaseHTTPProvider:
             self.last_reasoning_summary = ""
             if reasoning_yielded:
                 yield StreamChunk(kind="reset", text="")
-            # One status line, only when recovery is no longer instant.
-            status_due = budget.status_due() if budget is not None else (
-                not status_shown
-                and recovery_started is not None
-                and time.monotonic() - recovery_started >= 5.0
-            )
-            if status_due:
-                status_shown = True
-                yield StreamChunk(
-                    kind="status",
-                    text=f"Connection dropped — retrying (attempt {attempt + 1})…",
-                )
+            delay = self._backoff_delay(attempt, retry_after)
+            next_attempt = (budget.attempts + 1) if budget is not None else (attempt + 1)
+            attempt_cap = budget.max_attempts if budget is not None else max_attempts
             if budget is not None:
                 budget.note_retry_attempt(self.name)
-            await self._backoff(attempt, retry_after)
+            if delay > 0:
+                status_shown = True
+                if budget is not None:
+                    budget.status_shown = True
+                remaining = delay
+                while remaining > 0:
+                    yield StreamChunk(
+                        kind="status",
+                        text=format_retry_status(
+                            error,
+                            next_attempt=next_attempt,
+                            max_attempts=attempt_cap,
+                            wait_seconds=remaining,
+                        ),
+                    )
+                    step = min(1.0, remaining)
+                    await self._sleep(step)
+                    remaining -= step
+                yield StreamChunk(
+                    kind="status",
+                    text=format_retry_status(
+                        error,
+                        next_attempt=next_attempt,
+                        max_attempts=attempt_cap,
+                        wait_seconds=0.0,
+                    ),
+                )
+            else:
+                status_due = budget.status_due() if budget is not None else (
+                    not status_shown
+                    and recovery_started is not None
+                    and time.monotonic() - recovery_started >= 5.0
+                )
+                if status_due:
+                    status_shown = True
+                    yield StreamChunk(
+                        kind="status",
+                        text=format_retry_status(
+                            error,
+                            next_attempt=next_attempt,
+                            max_attempts=attempt_cap,
+                        ),
+                    )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[str]:
         """Stream answer text only, as plain strings (backward compatible)."""
@@ -2624,6 +2697,7 @@ __all__ = [
     "OpenAIProvider",
     "OpenAIResponsesProvider",
     "RecoveryBudget",
+    "format_retry_status",
     "StreamChunk",
     "attach_recovery_budget",
     "build_provider",

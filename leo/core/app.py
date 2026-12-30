@@ -52,6 +52,7 @@ from ..models.provider import (
     attach_recovery_budget,
     classify_model_error,
     estimate_tokens,
+    format_retry_status,
     is_retryable_model_error,
 )
 from ..models.overflow import is_context_overflow
@@ -6511,7 +6512,7 @@ class LeoApp:
         attempts = int(getattr(exc, "attempts", 0) or 0)
         providers = list(getattr(exc, "providers_tried", []) or [])
         kind = classify_model_error(exc)
-        if attempts > 1 and kind in {
+        if attempts >= 1 and kind in {
             "transport_drop", "timeout", "rate_limit", "server",
             "request_timeout_conflict", "stream_parse",
         }:
@@ -6525,7 +6526,8 @@ class LeoApp:
             }.get(kind, "model connection kept dropping")
             text = (
                 f"{text.rstrip('.')} - {what} "
-                f"({attempts} attempts, {models} model{'s' if models != 1 else ''}). "
+                f"({attempts} attempt{'s' if attempts != 1 else ''}, "
+                f"{models} model{'s' if models != 1 else ''}). "
                 "Completed steps are saved — send 'continue' to resume."
             )
         return code, text + suffix
@@ -6567,24 +6569,32 @@ class LeoApp:
             return "continue"
         return "retry"
 
+    def _recovery_delay(
+        self, exc: BaseException, budget: RecoveryBudget
+    ) -> float:
+        """Backoff seconds before a turn-loop re-entry."""
+        retry_cfg = getattr(self.settings.models, "retry", None)
+        base = float(getattr(retry_cfg, "backoff_base_seconds", 1.0))
+        cap = float(getattr(retry_cfg, "backoff_cap_seconds", 8.0))
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            return float(retry_after)
+        delay = min(base * (2 ** max(0, budget.attempts - 1)), cap)
+        return max(0.0, delay * 0.75)  # mid-jitter; exact spread is the provider's job
+
     async def _recovery_sleep(
         self,
         exc: BaseException,
         budget: RecoveryBudget,
         conversation_id: str,
         turn_started: str,
+        *,
+        delay: float | None = None,
+        on_tick: Callable[[float], Any] | None = None,
     ) -> None:
         """Backoff before a turn-loop re-entry; a user stop cancels it."""
-        retry_cfg = getattr(self.settings.models, "retry", None)
-        base = float(getattr(retry_cfg, "backoff_base_seconds", 1.0))
-        cap = float(getattr(retry_cfg, "backoff_cap_seconds", 8.0))
-        retry_after = getattr(exc, "retry_after", None)
-        if isinstance(retry_after, (int, float)) and retry_after > 0:
-            delay = float(retry_after)
-        else:
-            delay = min(base * (2 ** max(0, budget.attempts - 1)), cap)
-            delay *= 0.75  # mid-jitter; exact spread is the provider's job
-        deadline = delay
+        deadline = self._recovery_delay(exc, budget) if delay is None else max(0.0, float(delay))
+        last_sec = math.ceil(deadline) if deadline > 0 else 0
         while deadline > 0:
             step = min(0.25, deadline)
             await asyncio.sleep(step)
@@ -6593,6 +6603,11 @@ class LeoApp:
                 requested_by = await self._turn_stop_requested_by(conversation_id)
                 await self._clear_turn_stop(conversation_id)
                 raise TurnStopped(conversation_id, requested_by)
+            if on_tick is not None and deadline > 0:
+                sec = math.ceil(deadline)
+                if sec != last_sec:
+                    last_sec = sec
+                    on_tick(deadline)
 
     async def _terminal_model_error(
         self, conversation_id: str, channel: str, exc: BaseException,
@@ -7578,13 +7593,28 @@ class LeoApp:
                         recovery_budget.begin_episode()
                         if self._recovery_decision(exc, recovery_budget) == "terminal":
                             raise recovery_budget.annotate(exc)
-                        if recovery_budget.status_due():
-                            self.progress.narrate(
-                                "Connection dropped — retrying "
-                                f"(attempt {recovery_budget.attempts + 1})…"
+                        next_attempt = recovery_budget.attempts + 1
+                        delay = self._recovery_delay(exc, recovery_budget)
+                        self.progress.narrate(
+                            format_retry_status(
+                                exc,
+                                next_attempt=next_attempt,
+                                max_attempts=recovery_budget.max_attempts,
+                                wait_seconds=delay if delay > 0 else None,
                             )
+                        )
+                        recovery_budget.status_shown = True
                         await self._recovery_sleep(
-                            exc, recovery_budget, conversation_id, turn_started
+                            exc, recovery_budget, conversation_id, turn_started,
+                            delay=delay,
+                            on_tick=lambda rem, _exc=exc, _na=next_attempt: self.progress.narrate(
+                                format_retry_status(
+                                    _exc,
+                                    next_attempt=_na,
+                                    max_attempts=recovery_budget.max_attempts,
+                                    wait_seconds=rem,
+                                )
+                            ),
                         )
                         recovery_budget.note_retry_attempt()
                 # Match ask_stream: model output is redacted before it reaches
@@ -8719,32 +8749,76 @@ class LeoApp:
                             reason_tail
                         )
                         reason_tail = ""
-                        if decision == "retry" and reasoning_was_shown and not (
-                            recovery_budget.status_shown
-                        ):
-                            # Same visible reset/status the provider and
-                            # router layers give: the discarded reasoning
-                            # partial is being re-streamed, say so once
-                            # instead of silently duplicating it.
-                            recovery_budget.status_shown = True
-                            notice = (
-                                "Connection dropped — retrying "
-                                f"(attempt {recovery_budget.attempts + 1})…"
-                            )
-                            reporter.narrate(notice)
-                            yield ev(type="status", status="retrying",
-                                     message=notice, message_id=conversation_id)
-                        if recovery_budget.status_due():
-                            notice = (
-                                "Connection dropped — retrying "
-                                f"(attempt {recovery_budget.attempts + 1})…"
-                            )
-                            reporter.narrate(notice)
-                            yield ev(type="status", status="retrying",
-                                     message=notice, message_id=conversation_id)
-                        await self._recovery_sleep(
-                            exc, recovery_budget, conversation_id, turn_started
+                        next_attempt = recovery_budget.attempts + 1
+                        delay = self._recovery_delay(exc, recovery_budget)
+                        retry_reason = classify_model_error(exc)
+                        recovery_budget.status_shown = True
+                        notice = format_retry_status(
+                            exc,
+                            next_attempt=next_attempt,
+                            max_attempts=recovery_budget.max_attempts,
+                            wait_seconds=delay if delay > 0 else None,
                         )
+                        reporter.narrate(notice)
+                        yield ev(
+                            type="status",
+                            status="retrying",
+                            message=notice,
+                            attempt=next_attempt,
+                            max_attempts=recovery_budget.max_attempts,
+                            retry_in_seconds=max(1, math.ceil(delay)) if delay > 0 else 0,
+                            reason=retry_reason,
+                            message_id=conversation_id,
+                        )
+                        if delay > 0:
+                            remaining = delay
+                            last_sec = math.ceil(remaining)
+                            while remaining > 0:
+                                step = min(0.25, remaining)
+                                await asyncio.sleep(step)
+                                remaining -= step
+                                if await self._turn_stop_requested(conversation_id, turn_started):
+                                    requested_by = await self._turn_stop_requested_by(conversation_id)
+                                    await self._clear_turn_stop(conversation_id)
+                                    raise TurnStopped(conversation_id, requested_by)
+                                if remaining > 0:
+                                    sec = math.ceil(remaining)
+                                    if sec != last_sec:
+                                        last_sec = sec
+                                        tick_notice = format_retry_status(
+                                            exc,
+                                            next_attempt=next_attempt,
+                                            max_attempts=recovery_budget.max_attempts,
+                                            wait_seconds=remaining,
+                                        )
+                                        reporter.narrate(tick_notice)
+                                        yield ev(
+                                            type="status",
+                                            status="retrying",
+                                            message=tick_notice,
+                                            attempt=next_attempt,
+                                            max_attempts=recovery_budget.max_attempts,
+                                            retry_in_seconds=sec,
+                                            reason=retry_reason,
+                                            message_id=conversation_id,
+                                        )
+                            now_notice = format_retry_status(
+                                exc,
+                                next_attempt=next_attempt,
+                                max_attempts=recovery_budget.max_attempts,
+                                wait_seconds=0.0,
+                            )
+                            reporter.narrate(now_notice)
+                            yield ev(
+                                type="status",
+                                status="retrying",
+                                message=now_notice,
+                                attempt=next_attempt,
+                                max_attempts=recovery_budget.max_attempts,
+                                retry_in_seconds=0,
+                                reason=retry_reason,
+                                message_id=conversation_id,
+                            )
                         recovery_budget.note_retry_attempt()
                         continue
                     break

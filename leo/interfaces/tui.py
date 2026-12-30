@@ -478,7 +478,7 @@ class ChatTUI:
                     f"{(' — ' + detail) if detail else ''}",
                     style=style,
                 ))
-            elif kind in {"compaction.notice", "compaction.progress", "command.progress"}:
+            elif kind in {"status", "compaction.notice", "compaction.progress", "command.progress"}:
                 text = str(event.get("message") or event.get("content") or "")
                 if text:
                     self.console.print(Text(clean(text), style=self.theme.style("muted")))
