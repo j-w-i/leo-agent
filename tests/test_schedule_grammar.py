@@ -241,6 +241,41 @@ def test_cron_field_validation_is_stable() -> None:
     )
 
 
+def test_cron_out_of_range_rejected_before_expansion() -> None:
+    """Out-of-bounds cron ranges and values fail fast without expanding huge sets."""
+    for expr in (
+        "0-100000 * * * *",
+        "* * * * 1-100000",
+        "0-999999999 * * * *",
+        "* * * * 1-999999999",
+        "0-999999999 * * * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * * 13 *",
+        "* * * * 8",
+        "0-59 * * 0-12 *",
+    ):
+        with pytest.raises(ScheduleGrammarError) as caught:
+            parse_cron_expression(expr)
+        assert caught.value.code == "invalid_cron_expression"
+        assert len(str(caught.value)) < 300
+
+    # Weekday 7 alias remains valid as a single value and in ranges.
+    assert parse_cron_expression("0 9 * * 7").fields[5] == frozenset({0})
+    assert parse_cron_expression("0 9 * * 5-7").fields[5] == frozenset({0, 5, 6})
+    assert parse_cron_expression("0 9 * * 5-7/2").fields[5] == frozenset({0, 5})
+    assert parse_cron_expression("0 9 * * 7-7").fields[5] == frozenset({0})
+    assert parse_cron_expression("0 9 * * 0-7").fields[5] == frozenset(range(7))
+    # Valid steps, lists, and named fields are unchanged.
+    parsed = parse_cron_expression("*/15 5/10 1,15 jan,dec mon-fri")
+    assert parsed.fields[1] == frozenset({0, 15, 30, 45})
+    assert parsed.fields[2] == frozenset({5, 15})
+    assert parsed.fields[3] == frozenset({1, 15})
+    assert parsed.fields[4] == frozenset({1, 12})
+    assert parsed.fields[5] == frozenset({1, 2, 3, 4, 5})
+
+
 def test_dst_gap_advances_to_first_valid_minute() -> None:
     new_york = ZoneInfo("America/New_York")
     resolved = resolve_wall_time(datetime(2024, 3, 10, 2, 30), new_york)

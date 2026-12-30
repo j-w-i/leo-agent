@@ -321,6 +321,8 @@ def _cron_field_int(token: str, index: int, expression: str) -> int:
 
 def _parse_cron_field(field: str, index: int, expression: str) -> frozenset[int]:
     low, high = _CRON_LIMITS[index]
+    # Cron accepts 7 as an alias for Sunday in the weekday field.
+    max_input = 7 if index == 5 else high
     values: set[int] = set()
     for part in field.split(","):
         base, _, step_text = part.partition("/")
@@ -343,6 +345,11 @@ def _parse_cron_field(field: str, index: int, expression: str) -> frozenset[int]
             start = _cron_field_int(base, index, expression)
             # "5/10" means 5, 15, 25, ... rather than a single value.
             end = high if step_text else start
+        if not low <= start <= max_input or not low <= end <= max_input:
+            raise _error(
+                "invalid_cron_expression",
+                f"Invalid cron expression {expression!r}: field out of range ({low}-{high}).",
+            )
         if start > end:
             raise _error(
                 "invalid_cron_expression",
@@ -350,14 +357,7 @@ def _parse_cron_field(field: str, index: int, expression: str) -> frozenset[int]
             )
         values.update(range(start, end + 1, step))
     if index == 5:
-        # Cron accepts 7 as an alias for Sunday. Convert before the range check.
         values = {0 if value == 7 else value for value in values}
-    invalid = sorted(value for value in values if not low <= value <= high)
-    if invalid:
-        raise _error(
-            "invalid_cron_expression",
-            f"Invalid cron expression {expression!r}: field out of range {invalid}.",
-        )
     if not values:
         raise _error("invalid_cron_expression", f"Invalid cron expression {expression!r}: empty field.")
     return frozenset(values)
