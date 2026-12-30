@@ -763,7 +763,7 @@ async def test_command_card_keeps_full_multiline_heredoc_without_preview_note() 
     decision = await permissions.authorize(
         "agent:main", "tool:shell", "/workspace", RiskLevel.HIGH,
         risk_reason="python3 inline heredoc script (10 lines; imports playwright; calls screenshot)",
-        command=heredoc_cmd,
+        full_command=heredoc_cmd,
         command_preview=heredoc_cmd[:300],
     )
     assert decision.requires_approval and decision.approval_id

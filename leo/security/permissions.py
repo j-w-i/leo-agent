@@ -582,7 +582,7 @@ class PermissionManagerImpl:
                 metadata["risk_reason"] = risk_reason
             if risk_trustable is not None:
                 metadata["risk_trustable"] = risk_trustable
-            full_command = str(context.get("command") or "")
+            full_command = str(context.get("full_command") or "")
             if full_command:
                 metadata["command"] = full_command
             if command_preview:

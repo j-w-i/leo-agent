@@ -1112,7 +1112,7 @@ class ToolExecutorImpl:
                         tool_call_id=call.id,
                         arguments_digest=current_digest,
                         risk_reason=risk_reason,
-                        command=full_command,
+                        full_command=full_command,
                         command_preview=command_preview,
                         review_command=(
                             str(call.arguments.get("command") or "")
