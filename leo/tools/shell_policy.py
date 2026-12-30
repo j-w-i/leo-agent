@@ -1294,12 +1294,9 @@ def _is_headless_local_render(name: str, args: list[str], settings: Settings) ->
                 paths_to_check.append(out)
         elif arg.startswith("--user-data-dir="):
             data_dir = arg.split("=", 1)[1]
-            if not data_dir:
+            if not data_dir or data_dir.startswith("-") or ".." in PurePath(data_dir).parts:
                 return False
             paths_to_check.append(data_dir)
-        elif arg == "--user-data-dir" and i + 1 < len(args):
-            i += 1
-            paths_to_check.append(args[i])
         elif arg == "--window-size" and i + 1 < len(args) and re.fullmatch(r"\d+,\d+", args[i + 1]):
             i += 1
         elif arg in _HEADLESS_ALLOW_BOOL_FLAGS or _HEADLESS_ALLOW_VALUE_RE.fullmatch(arg):

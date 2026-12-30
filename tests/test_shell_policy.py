@@ -1066,7 +1066,7 @@ def test_headless_browser_local_render_is_medium_not_privilege_escalation(
     commands = (
         f"chromium-browser --headless --disable-gpu --no-sandbox --window-size=1280,720 "
         f"--hide-scrollbars --screenshot=.leo/media/outbound/dark-s3.png file://{html_file}",
-        f"google-chrome --headless=new --no-sandbox "
+        f"google-chrome --headless=new --no-sandbox --user-data-dir={tmp_path / 'profile'} "
         f"--print-to-pdf={tmp_path / 'out.pdf'} {html_file}",
     )
     for command in commands:
@@ -1098,6 +1098,9 @@ def test_headless_browser_no_sandbox_stays_high_when_unsafe(
         f"chromium-browser --headless --no-sandbox --browser-subprocess-path=/bin/sh --screenshot=out.png {local_html}",
         f"chromium-browser --headless --no-sandbox --log-file=/tmp/out.log --screenshot=out.png {local_html}",
         f"chromium-browser --headless --no-sandbox --crash-dumps-dir=/tmp/dumps --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --user-data-dir --log-file=/tmp/out.log --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --user-data-dir --utility-cmd-prefix=sh --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --user-data-dir=/etc/profile --screenshot=out.png {local_html}",
         f"chromium-browser --no-sandbox --screenshot=out.png {local_html}",
         "docker run --no-sandbox alpine",
     )
