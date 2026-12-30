@@ -90,6 +90,7 @@ import {
   type TrailState,
 } from "./transcript";
 import {
+  enterAltScreenWithMouse,
   isMouseInput,
   scrollBy,
   scrollbar,
@@ -598,23 +599,9 @@ export function App({
 
   // Full-screen alternate buffer + SGR mouse reporting: Ink keeps drawing as
   // usual into the alternate screen, wheel events scroll the transcript, and
-  // both mouse reporting and the operator's scrollback are restored on exit.
-  useEffect(() => {
-    const enter = "\u001b[?1049h\u001b[H\u001b[?1000h\u001b[?1006h";
-    const leave = "\u001b[?1006l\u001b[?1000l\u001b[?1049l";
-    let restored = false;
-    const restore = () => {
-      if (restored) return;
-      restored = true;
-      stdout.write(leave);
-    };
-    stdout.write(enter);
-    process.on("exit", restore);
-    return () => {
-      process.off("exit", restore);
-      restore();
-    };
-  }, [stdout]);
+  // both mouse reporting and the operator's scrollback are restored on exit,
+  // SIGTERM, and SIGHUP (SSH/tmux disconnect).
+  useEffect(() => enterAltScreenWithMouse(stdout), [stdout]);
 
   useEffect(() => {
     const onResize = () =>

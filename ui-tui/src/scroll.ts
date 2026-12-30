@@ -147,3 +147,76 @@ export function wheelDelta(chunk: string): number | null {
   }
   return sawWheel ? delta : null;
 }
+
+export const ENTER_ALT_SCREEN_AND_MOUSE = "\u001b[?1049h\u001b[H\u001b[?1000h\u001b[?1006h";
+export const LEAVE_ALT_SCREEN_AND_MOUSE = "\u001b[?1006l\u001b[?1000l\u001b[?1049l";
+
+export interface TerminalProcessLike {
+  pid: number;
+  platform?: string;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  off(event: string, listener: (...args: unknown[]) => void): unknown;
+  kill(pid: number, signal?: NodeJS.Signals | number): unknown;
+}
+
+/**
+ * Enter alternate screen + SGR mouse reporting and guarantee restoration on
+ * normal unmount, `process` exit, `SIGTERM`, and `SIGHUP` (SSH/tmux disconnect).
+ * Signal handlers restore synchronously, detach themselves, and re-raise the
+ * signal so the process exits with its original signal status.
+ */
+export function enterAltScreenWithMouse(
+  stdout: { write(chunk: string): unknown },
+  proc: TerminalProcessLike = process,
+): () => void {
+  let restored = false;
+  let detached = false;
+
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    try {
+      stdout.write(LEAVE_ALT_SCREEN_AND_MOUSE);
+    } catch {
+      // On SSH/tmux disconnect (SIGHUP) stdout may already be closed (EPIPE/EIO).
+    }
+  };
+
+  const signals: NodeJS.Signals[] =
+    (proc.platform ?? process.platform) === "win32"
+      ? ["SIGTERM"]
+      : ["SIGTERM", "SIGHUP"];
+
+  const signalHandlers = new Map<NodeJS.Signals, () => void>();
+
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    proc.off("exit", restore);
+    for (const [signal, handler] of signalHandlers) {
+      proc.off(signal, handler);
+    }
+  };
+
+  for (const signal of signals) {
+    const handler = () => {
+      restore();
+      detach();
+      proc.kill(proc.pid, signal);
+    };
+    signalHandlers.set(signal, handler);
+    proc.on(signal, handler);
+  }
+
+  proc.on("exit", restore);
+  try {
+    stdout.write(ENTER_ALT_SCREEN_AND_MOUSE);
+  } catch {
+    // Ignore write failure on an already-closed stream.
+  }
+
+  return () => {
+    detach();
+    restore();
+  };
+}
