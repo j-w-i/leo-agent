@@ -324,12 +324,15 @@ class ApprovalNotifier:
         preview = " ".join(str(payload.get("content_preview") or "").split())[:300]
         if preview:
             lines += ["", f"Note: {preview}"]
+        full_shown = _command_shown(payload, max_chars=None, preserve_newlines=True)
         shown = _command_shown(payload, max_chars=2500, preserve_newlines=True)
         if shown:
             if "\n" in shown:
                 lines += ["", "Command:", shown]
             else:
                 lines += ["", f"Command: {shown}"]
+            if len(full_shown) > 2500:
+                lines.append("(truncated in chat; view the full command on the approval card)")
         if reason:
             lines += ["", f"Why: {reason}"]
         lines.append(command_risk_line(risk))

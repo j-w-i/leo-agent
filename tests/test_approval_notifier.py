@@ -1382,10 +1382,21 @@ def test_command_body_shows_full_multiline_heredoc_script() -> None:
     assert "Command:\npython3 - <<'EOF'\nfrom playwright.sync_api import sync_playwright" in text
     assert "browser.close()\nEOF" in text
     assert "Why: python3 inline heredoc script (10 lines; imports playwright; calls screenshot)" in text
+    assert "truncated in chat" not in text
 
     # Default command_shown keeps its 300-char single-line bound; multiline mode caps at 2500.
     assert len(command_shown({"command": heredoc_cmd})) == 300
     huge = "python3 - <<'EOF'\n" + ("print('x')\n" * 400) + "EOF"
     bounded = command_shown({"command": huge}, max_chars=2500, preserve_newlines=True)
     assert len(bounded) <= 2500 and bounded.endswith("\u2026") and "\n" in bounded
+
+    huge_text = notifier._command_message({
+        "approval_id": "apr_huge",
+        "action": "tool:shell",
+        "resource": "/workspace",
+        "risk": "high",
+        "risk_reason": "python3 inline heredoc script (400 lines)",
+        "command": huge,
+    })
+    assert "(truncated in chat; view the full command on the approval card)" in huge_text
 

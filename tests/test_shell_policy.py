@@ -1064,8 +1064,8 @@ def test_headless_browser_local_render_is_medium_not_privilege_escalation(
     settings.security.allowed_roots = [tmp_path]
     html_file = tmp_path / ".leo" / "media" / "dark-s3.html"
     commands = (
-        f"chromium-browser --headless --disable-gpu --no-sandbox "
-        f"--screenshot=.leo/media/outbound/dark-s3.png file://{html_file}",
+        f"chromium-browser --headless --disable-gpu --no-sandbox --window-size=1280,720 "
+        f"--hide-scrollbars --screenshot=.leo/media/outbound/dark-s3.png file://{html_file}",
         f"google-chrome --headless=new --no-sandbox "
         f"--print-to-pdf={tmp_path / 'out.pdf'} {html_file}",
     )
@@ -1079,8 +1079,8 @@ def test_headless_browser_local_render_is_medium_not_privilege_escalation(
 def test_headless_browser_no_sandbox_stays_high_when_unsafe(
     tmp_path, monkeypatch
 ) -> None:
-    """#525: --no-sandbox stays HIGH for remote URLs, out-of-workspace targets,
-    remote debugging flags, non-headless invocations, or non-browser tools."""
+    """#525: --no-sandbox stays HIGH for remote URLs, non-canonical/traversal
+    file: URLs, out-of-workspace targets, non-allowlisted flags, or non-browser tools."""
     monkeypatch.chdir(tmp_path)
     settings = _settings()
     settings.security.allowed_roots = [tmp_path]
@@ -1089,7 +1089,15 @@ def test_headless_browser_no_sandbox_stays_high_when_unsafe(
         "chromium-browser --headless --no-sandbox --screenshot=out.png https://example.com",
         f"chromium-browser --headless --no-sandbox --screenshot=/etc/out.png file://{local_html}",
         "chromium-browser --headless --no-sandbox --screenshot=out.png file:///etc/passwd",
+        "chromium-browser --headless --no-sandbox --screenshot=out.png file:/etc/passwd",
+        f"chromium-browser --headless --no-sandbox --screenshot=out.png file://{tmp_path}/%2e%2e/%2e%2e/etc/passwd",
+        "chromium-browser --headless --no-sandbox --screenshot=out.png file://evil.example/a.html",
         f"chromium-browser --headless --no-sandbox --remote-debugging-port=9222 --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --utility-cmd-prefix=sh --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --gpu-launcher=/bin/sh --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --browser-subprocess-path=/bin/sh --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --log-file=/tmp/out.log --screenshot=out.png {local_html}",
+        f"chromium-browser --headless --no-sandbox --crash-dumps-dir=/tmp/dumps --screenshot=out.png {local_html}",
         f"chromium-browser --no-sandbox --screenshot=out.png {local_html}",
         "docker run --no-sandbox alpine",
     )

@@ -23,7 +23,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path, PurePath
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ..config import Settings
 from ..contracts import RiskLevel, RiskReason
@@ -1198,28 +1198,64 @@ _HEADLESS_BROWSERS = frozenset({
     "brave-browser",
 })
 
-_HEADLESS_UNSAFE_FLAG_PREFIXES = (
-    "--remote-debugging-port",
-    "--remote-debugging-address",
-    "--load-extension",
-    "--proxy-server",
-    "--proxy-pac-url",
-    "--disable-web-security",
-    "--allow-file-access-from-files",
+_HEADLESS_ALLOW_BOOL_FLAGS = frozenset({
+    "--headless",
+    "--headless=new",
+    "--headless=old",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-software-rasterizer",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-translate",
+    "--metrics-recording-only",
+    "--run-all-compositor-stages-before-draw",
+    "--print-to-pdf-no-header",
+    "--no-pdf-header-footer",
+    "--no-margins",
+    "--ignore-gpu-blocklist",
+})
+
+_HEADLESS_ALLOW_VALUE_RE = re.compile(
+    r"^--(?:"
+    r"window-size=\d+,\d+|"
+    r"virtual-time-budget=\d+|"
+    r"force-device-scale-factor=\d+(?:\.\d+)?|"
+    r"default-background-color=[0-9a-fA-F]{6,8}|"
+    r"font-render-hinting=(?:none|slight|medium|full|max)|"
+    r"timeout=\d+"
+    r")$"
 )
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
 def _local_render_target_path(raw: str) -> str | None:
-    """Return local filesystem path for a file:// URL or plain path, or None if remote."""
+    """Return local filesystem path for a file: URL or plain path, or None if remote/unsafe."""
     lower = raw.lower()
-    if lower.startswith("file://"):
-        rest = raw[len("file://"):]
-        if rest.lower().startswith("localhost/"):
-            return rest[len("localhost"):]
-        if rest.startswith("/"):
-            return rest
+    if lower.startswith("file:"):
+        parsed = urlparse(raw)
+        if parsed.netloc.lower() not in {"", "localhost"}:
+            return None
+        decoded = unquote(parsed.path)
+        if (
+            not decoded.startswith("/")
+            or "%" in decoded
+            or "\x00" in decoded
+            or ".." in PurePath(decoded).parts
+        ):
+            return None
+        return decoded
+    if "://" in raw or _URL_SCHEME_RE.match(raw):
         return None
-    if "://" in raw or lower.startswith(("javascript:", "data:", "about:")):
+    if "\x00" in raw or "%" in raw or ".." in PurePath(raw).parts:
         return None
     return raw
 
@@ -1228,10 +1264,10 @@ def _is_headless_local_render(name: str, args: list[str], settings: Settings) ->
     """True when a headless browser renders a local workspace file to screenshot/PDF.
 
     Linux/container Chromium invocations routinely need ``--no-sandbox`` to
-    render a local HTML file to PNG/PDF. When the invocation is strictly
-    headless, writes a screenshot/PDF inside the workspace, targets only local
-    workspace files (no remote URLs), and passes no remote-debugging or
-    extension flags, it is routine local work rather than privilege escalation.
+    render a local HTML file to PNG/PDF. Uses a strict flag allowlist: only
+    known-benign headless render flags and workspace-bounded output/profile
+    paths are permitted; any unknown flag (such as launcher, subprocess, log,
+    or debugging switches) keeps the command at HIGH risk.
     """
     if name not in _HEADLESS_BROWSERS:
         return False
@@ -1258,14 +1294,19 @@ def _is_headless_local_render(name: str, args: list[str], settings: Settings) ->
                 paths_to_check.append(out)
         elif arg.startswith("--user-data-dir="):
             data_dir = arg.split("=", 1)[1]
-            if data_dir:
-                paths_to_check.append(data_dir)
+            if not data_dir:
+                return False
+            paths_to_check.append(data_dir)
         elif arg == "--user-data-dir" and i + 1 < len(args):
             i += 1
             paths_to_check.append(args[i])
-        elif any(arg == prefix or arg.startswith(prefix + "=") for prefix in _HEADLESS_UNSAFE_FLAG_PREFIXES):
+        elif arg == "--window-size" and i + 1 < len(args) and re.fullmatch(r"\d+,\d+", args[i + 1]):
+            i += 1
+        elif arg in _HEADLESS_ALLOW_BOOL_FLAGS or _HEADLESS_ALLOW_VALUE_RE.fullmatch(arg):
+            pass
+        elif arg.startswith("-"):
             return False
-        elif not arg.startswith("-"):
+        else:
             targets.append(arg)
         i += 1
 

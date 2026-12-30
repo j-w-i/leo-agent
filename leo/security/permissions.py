@@ -582,6 +582,8 @@ class PermissionManagerImpl:
                 metadata["risk_reason"] = risk_reason
             if risk_trustable is not None:
                 metadata["risk_trustable"] = risk_trustable
+            # Callers must pass an already-redacted string in ``full_command``
+            # before it is persisted to approval metadata and emitted.
             full_command = str(context.get("full_command") or "")
             if full_command:
                 metadata["command"] = full_command
