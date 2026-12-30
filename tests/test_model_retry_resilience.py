@@ -990,3 +990,76 @@ async def test_ask_stream_emits_live_retry_status_and_terminal_attempt_count(app
     _, content = LeoApp._model_error_content(single)
     assert "(1 attempt, 1 model)" in content
 
+
+@pytest.mark.asyncio
+async def test_two_episode_failover_emits_notice_each_episode() -> None:
+    """#530 review: end_episode() resets failover_shown so a second separate
+    drop later in the same turn still emits a visible failover notice."""
+    from leo.models.provider import attach_recovery_budget
+
+    settings = _router_settings()
+    primary = _FakeProvider(
+        "primary",
+        [ModelTransportError("dropped")],
+        settings.models.providers["primary"],
+    )
+    backup = _FakeProvider(
+        "backup",
+        [StreamChunk(kind="text", text="ok")],
+        settings.models.providers["backup"],
+    )
+    clock = {"t": 0.0}
+    router = ModelRouter(
+        settings, providers={"primary": primary, "backup": backup},
+        now=lambda: clock["t"],
+    )
+    budget = RecoveryBudget(max_attempts=8, clock=lambda: clock["t"])
+
+    req1 = _request()
+    attach_recovery_budget(req1, budget)
+    chunks1 = [c async for c in router.stream_events(req1)]
+    statuses1 = [c.text for c in chunks1 if c.kind == "status"]
+    assert statuses1 == ["Primary model unreachable — switched to backup."]
+    assert budget.failover_shown is False
+
+    # Advance past the router cooldown so primary is attempted again on a later step.
+    clock["t"] = 300.0
+    req2 = _request()
+    attach_recovery_budget(req2, budget)
+    chunks2 = [c async for c in router.stream_events(req2)]
+    statuses2 = [c.text for c in chunks2 if c.kind == "status"]
+    assert statuses2 == ["Primary model unreachable — switched to backup."]
+
+
+@pytest.mark.asyncio
+async def test_stream_retry_long_wait_uses_coarse_countdown_ticks() -> None:
+    """#530 review: long Retry-After waits use coarser ticks instead of 1/sec spam."""
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429, headers={"retry-after": "30"},
+                json={"error": {"message": "slow down"}}, request=request,
+            )
+        return httpx.Response(
+            200,
+            content=_sse({"choices": [{"delta": {"content": "ok"},
+                                        "finish_reason": "stop"}]}),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        )
+
+    provider = _provider(handler, sleeps=sleeps)
+    chunks = [c async for c in provider.stream_events(_request())]
+    statuses = [c.text for c in chunks if c.kind == "status"]
+    assert sleeps[:3] == [5.0, 5.0, 5.0]
+    assert sum(sleeps) == 30.0
+    assert len(statuses) < 25
+    assert statuses[0] == "Rate limited — retrying in 30s (attempt 2/4)…"
+    assert statuses[-1] == "Rate limited — retrying (attempt 2/4)…"
+    await provider.aclose()
+

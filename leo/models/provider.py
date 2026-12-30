@@ -591,11 +591,12 @@ class RecoveryBudget:
     def end_episode(self) -> None:
         """A model call succeeded; bank recovery time and reset episode counters."""
         # A later, separate drop in the same turn is a fresh episode: it gets
-        # its own attempt allowance, malformed-data retry, and live status,
-        # while accumulated recovery wall-clock time still caps the turn.
+        # its own attempt allowance, malformed-data retry, failover notice, and
+        # live status, while accumulated recovery wall-clock time still caps the turn.
         self.parse_retry_used = False
         self.attempts = 0
         self.status_shown = False
+        self.failover_shown = False
         if self._episode_started is not None:
             self._accumulated += max(0.0, self._clock() - self._episode_started)
             self._episode_started = None
@@ -1717,7 +1718,8 @@ class BaseHTTPProvider:
                             wait_seconds=remaining,
                         ),
                     )
-                    step = min(1.0, remaining)
+                    tick = 15.0 if remaining > 60.0 else (5.0 if remaining > 15.0 else 1.0)
+                    step = min(tick, remaining)
                     await self._sleep(step)
                     remaining -= step
                 yield StreamChunk(
