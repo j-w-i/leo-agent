@@ -729,3 +729,68 @@ async def test_authorize_passes_title_and_preview_to_approval_event() -> None:
     assert decision.requires_approval and decision.approval_id
     assert seen and seen[-1]["title"] == "learn a durable memory note"
     assert seen[-1]["content_preview"] == "Shoaib prefers concise bullet replies."
+
+
+async def test_command_card_keeps_full_multiline_heredoc_without_preview_note() -> None:
+    """#525: full command text is stored in metadata['command'] and shown on
+    the card without the legacy 'stored command preview' truncation warning."""
+    import json
+    from leo.contracts import RiskLevel
+
+    heredoc_cmd = (
+        "python3 - <<'EOF'\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "html_files = ['slide-1.html', 'slide-2.html', 'slide-3.html', 'slide-4.html']\n"
+        "with sync_playwright() as p:\n"
+        "    browser = p.chromium.launch()\n"
+        "    page = browser.new_page(viewport={'width': 1280, 'height': 720})\n"
+        "    for name in html_files:\n"
+        "        page.goto(f'file:///workspace/{name}')\n"
+        "        page.screenshot(path=name.replace('.html', '.png'))\n"
+        "    browser.close()\n"
+        "EOF"
+    )
+    assert len(heredoc_cmd) > 300
+
+    bus = EventBus(persist=False)
+    seen: list[dict] = []
+
+    async def _capture(event) -> None:
+        seen.append(dict(event.payload))
+
+    bus.subscribe("approval.requested", _capture)
+    permissions = _permissions(events=bus)
+    decision = await permissions.authorize(
+        "agent:main", "tool:shell", "/workspace", RiskLevel.HIGH,
+        risk_reason="python3 inline heredoc script (10 lines; imports playwright; calls screenshot)",
+        command=heredoc_cmd,
+        command_preview=heredoc_cmd[:300],
+    )
+    assert decision.requires_approval and decision.approval_id
+    assert seen and seen[-1]["command"] == heredoc_cmd
+
+    row = {
+        "id": decision.approval_id,
+        "action": "tool:shell",
+        "resource": "/workspace",
+        "risk": "high",
+        "status": "pending",
+        "metadata": json.dumps({
+            "command": heredoc_cmd,
+            "command_preview": heredoc_cmd[:300],
+            "risk_reason": "python3 inline heredoc script (10 lines; imports playwright; calls screenshot)",
+        }),
+        "kind": "command",
+    }
+    card = card_from_row(row)
+    assert "page.screenshot(path=name.replace('.html', '.png'))" in card.body
+    assert "browser.close()\nEOF" in card.body
+    assert "(stored command preview; full text was not kept)" not in card.body
+
+    legacy_row = {
+        **row,
+        "metadata": json.dumps({"command_preview": heredoc_cmd[:300]}),
+    }
+    legacy_card = card_from_row(legacy_row)
+    assert "(stored command preview; full text was not kept)" in legacy_card.body
+

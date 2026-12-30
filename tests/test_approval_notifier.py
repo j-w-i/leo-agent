@@ -1348,3 +1348,44 @@ def test_learning_note_card_names_the_note_it_wants_to_save() -> None:
     })
     assert "LEO wants to save a durable memory note." in text
     assert "Note: Shoaib prefers concise bullet replies." in text
+
+
+def test_command_body_shows_full_multiline_heredoc_script() -> None:
+    """#525: chat approval notifications keep multiline heredoc scripts readable
+    past 300 characters so the operator can audit what they are approving."""
+    from leo.security.approval_cards import command_shown
+
+    heredoc_cmd = (
+        "python3 - <<'EOF'\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "html_files = ['slide-1.html', 'slide-2.html', 'slide-3.html', 'slide-4.html']\n"
+        "with sync_playwright() as p:\n"
+        "    browser = p.chromium.launch()\n"
+        "    page = browser.new_page(viewport={'width': 1280, 'height': 720})\n"
+        "    for name in html_files:\n"
+        "        page.goto(f'file:///workspace/{name}')\n"
+        "        page.screenshot(path=name.replace('.html', '.png'))\n"
+        "    browser.close()\n"
+        "EOF"
+    )
+    assert len(heredoc_cmd) > 300
+
+    notifier = ApprovalNotifier(FakeGateway(), _settings())
+    text = notifier._command_message({
+        "approval_id": "apr_heredoc",
+        "action": "tool:shell",
+        "resource": "/workspace",
+        "risk": "high",
+        "risk_reason": "python3 inline heredoc script (10 lines; imports playwright; calls screenshot)",
+        "command": heredoc_cmd,
+    })
+    assert "Command:\npython3 - <<'EOF'\nfrom playwright.sync_api import sync_playwright" in text
+    assert "browser.close()\nEOF" in text
+    assert "Why: python3 inline heredoc script (10 lines; imports playwright; calls screenshot)" in text
+
+    # Default command_shown keeps its 300-char single-line bound; multiline mode caps at 2500.
+    assert len(command_shown({"command": heredoc_cmd})) == 300
+    huge = "python3 - <<'EOF'\n" + ("print('x')\n" * 400) + "EOF"
+    bounded = command_shown({"command": huge}, max_chars=2500, preserve_newlines=True)
+    assert len(bounded) <= 2500 and bounded.endswith("\u2026") and "\n" in bounded
+

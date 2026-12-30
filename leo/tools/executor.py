@@ -1091,13 +1091,16 @@ class ToolExecutorImpl:
                     ):
                         resource = str(self.settings.root.resolve())
                     current_digest = arguments_digest(call.arguments)
+                    full_command = ""
                     command_preview = ""
                     if call.name in {"shell", "terminal"}:
                         try:
-                            command_preview = str(
+                            full_command = str(
                                 self._redact(str(call.arguments.get("command") or ""))
-                            )[:300]
+                            )
+                            command_preview = full_command[:300]
                         except Exception:  # noqa: BLE001 - preview is cosmetic
+                            full_command = ""
                             command_preview = ""
                     permission_decision = await self.permissions.authorize(
                         call.actor,
@@ -1109,6 +1112,7 @@ class ToolExecutorImpl:
                         tool_call_id=call.id,
                         arguments_digest=current_digest,
                         risk_reason=risk_reason,
+                        command=full_command,
                         command_preview=command_preview,
                         review_command=(
                             str(call.arguments.get("command") or "")

@@ -324,9 +324,12 @@ class ApprovalNotifier:
         preview = " ".join(str(payload.get("content_preview") or "").split())[:300]
         if preview:
             lines += ["", f"Note: {preview}"]
-        shown = _command_shown(payload)
+        shown = _command_shown(payload, max_chars=2500, preserve_newlines=True)
         if shown:
-            lines += ["", f"Command: {shown}"]
+            if "\n" in shown:
+                lines += ["", "Command:", shown]
+            else:
+                lines += ["", f"Command: {shown}"]
         if reason:
             lines += ["", f"Why: {reason}"]
         lines.append(command_risk_line(risk))

@@ -1120,15 +1120,22 @@ def command_what(payload: Mapping[str, Any], *, include_reason: bool = True) -> 
     return sentence
 
 
-def command_shown(payload: Mapping[str, Any], *, max_chars: int = 300) -> str:
-    """The exact command behind a command approval, redacted and bounded.
+def command_shown(
+    payload: Mapping[str, Any],
+    *,
+    max_chars: int | None = 300,
+    preserve_newlines: bool = False,
+) -> str:
+    """The exact command behind a command approval, redacted and optionally bounded.
 
     Without it the card only says what kind of action it is, and the operator
     cannot see which command they are approving. The value is already redacted
-    where the approval was raised; this only bounds it.
+    where the approval was raised; when *preserve_newlines* is true, line breaks
+    are kept so multi-line scripts (such as heredocs) can be audited in place.
     """
-    command = " ".join(str(payload.get("command") or "").split())
-    if len(command) > max_chars:
+    raw = str(payload.get("command") or "")
+    command = raw.strip() if preserve_newlines else " ".join(raw.split())
+    if max_chars is not None and len(command) > max_chars:
         command = command[: max_chars - 1].rstrip() + "…"
     return command
 
@@ -1193,9 +1200,8 @@ def _command_card(row: Mapping[str, Any]) -> ApprovalCard:
     action = str(row.get("action") or "?")
     resource = row.get("resource")
     risk = str(row.get("risk") or "?").strip().lower()
-    command = str(
-        metadata.get("command") or metadata.get("command_preview") or ""
-    ).strip()
+    full_command = str(metadata.get("command") or "").strip()
+    command = full_command or str(metadata.get("command_preview") or "").strip()
     reason = ""
     for candidate in (metadata.get("risk_reason"), row.get("reason")):
         text = str(candidate or "").strip()
@@ -1212,7 +1218,7 @@ def _command_card(row: Mapping[str, Any]) -> ApprovalCard:
         except Exception:  # noqa: BLE001 - card copy must not break presentation
             reason = f"command classified high risk: {command}"
     note = ""
-    if command and len(command) >= 300:
+    if not full_command and command and len(command) >= 300:
         note = "(stored command preview; full text was not kept)"
     elif not command:
         note = "Command not stored on this approval."

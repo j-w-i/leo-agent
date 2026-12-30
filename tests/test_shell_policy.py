@@ -1052,3 +1052,81 @@ def test_heredoc_network_to_other_hosts_still_asks() -> None:
     ):
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+
+def test_headless_browser_local_render_is_medium_not_privilege_escalation(
+    tmp_path, monkeypatch
+) -> None:
+    """#525: rendering a local HTML file to screenshot/PDF via headless Chromium
+    with --no-sandbox is routine local work, not privilege escalation."""
+    monkeypatch.chdir(tmp_path)
+    settings = _settings()
+    settings.security.allowed_roots = [tmp_path]
+    html_file = tmp_path / ".leo" / "media" / "dark-s3.html"
+    commands = (
+        f"chromium-browser --headless --disable-gpu --no-sandbox "
+        f"--screenshot=.leo/media/outbound/dark-s3.png file://{html_file}",
+        f"google-chrome --headless=new --no-sandbox "
+        f"--print-to-pdf={tmp_path / 'out.pdf'} {html_file}",
+    )
+    for command in commands:
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "headless" in reason
+        assert "privilege" not in reason.lower()
+
+
+def test_headless_browser_no_sandbox_stays_high_when_unsafe(
+    tmp_path, monkeypatch
+) -> None:
+    """#525: --no-sandbox stays HIGH for remote URLs, out-of-workspace targets,
+    remote debugging flags, non-headless invocations, or non-browser tools."""
+    monkeypatch.chdir(tmp_path)
+    settings = _settings()
+    settings.security.allowed_roots = [tmp_path]
+    local_html = tmp_path / "a.html"
+    unsafe_commands = (
+        "chromium-browser --headless --no-sandbox --screenshot=out.png https://example.com",
+        f"chromium-browser --headless --no-sandbox --screenshot=/etc/out.png file://{local_html}",
+        "chromium-browser --headless --no-sandbox --screenshot=out.png file:///etc/passwd",
+        f"chromium-browser --headless --no-sandbox --remote-debugging-port=9222 --screenshot=out.png {local_html}",
+        f"chromium-browser --no-sandbox --screenshot=out.png {local_html}",
+        "docker run --no-sandbox alpine",
+    )
+    for command in unsafe_commands:
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.HIGH, (command, tier, reason)
+
+
+def test_non_readonly_heredoc_reason_summarizes_script() -> None:
+    """#525: approval reasons for inline heredoc scripts describe what the script
+    does instead of 'runs an opaque target (<<EOF)'."""
+    settings = _settings()
+    py_heredoc = (
+        "python3 - <<'EOF'\n"
+        "from pathlib import Path\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "Path('slide.html').write_text('<h1>Hello</h1>')\n"
+        "with sync_playwright() as p:\n"
+        "    browser = p.chromium.launch()\n"
+        "    page = browser.new_page()\n"
+        "    page.goto('file:///tmp/slide.html')\n"
+        "    page.screenshot(path='slide.png')\n"
+        "    browser.close()\n"
+        "EOF\n"
+    )
+    tier, reason = assess_command(py_heredoc, settings)
+    assert tier is RiskLevel.HIGH
+    assert "opaque target" not in reason
+    assert "inline heredoc script" in reason
+    assert "playwright" in reason
+    assert "write_text" in reason
+    assert "screenshot" in reason
+    assert "lines" in reason
+
+    sh_heredoc = "bash <<'EOF'\necho hello\nrm -rf tmp\nEOF\n"
+    sh_tier, sh_reason = assess_command(sh_heredoc, settings)
+    assert sh_tier is RiskLevel.HIGH
+    assert "opaque target" not in sh_reason
+    assert "bash inline heredoc script" in sh_reason
+
